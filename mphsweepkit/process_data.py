@@ -1,11 +1,14 @@
-from dataclasses import dataclass
-from typing import Any, Literal, cast
+from dataclasses import dataclass, replace
+from collections.abc import Callable
+from typing import Any, Literal, Mapping, cast
 from pathlib import Path
 import numpy as np
 import pandas as pd
 from matplotlib.axes import Axes
+from matplotlib.colors import to_rgba
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
 # Import of meta data
 from .meta_names import METADATA_ROW_NAMES
@@ -20,15 +23,19 @@ class PlotSettings:
     show_grid: bool = True
     grid_which: Literal["major", "minor", "both"] = "both"
     grid_alpha: float = 0.3
-    marker: str = "o"
-    marker_size: float = 4
     line_width: float = 1.8
+    line_alpha: float | None = None
+    marker_alpha: float | None = None
     color_map_name: str = "viridis"
+    color_map: Mapping[Any, Any] | None = None
     line_styles: tuple[str, ...] = ("-", "--", "-.", ":")
+    marker_styles: tuple[str | None, ...] = (None,)
     show_color_legend: bool = True
     show_style_legend: bool = True
     color_legend_anchor: tuple[float, float] = (1.02, 1)
     style_legend_anchor: tuple[float, float] = (1.02, 0.45)
+    style_legend_color: Any = "black"
+    style_value_labels: Mapping[Any, str] | None = None
     legend_loc: Literal[
         "best",
         "upper right",
@@ -58,6 +65,59 @@ class PlotTextOverrides:
     color_unit: str | None = None
     style_label: str | None = None
     style_unit: str | None = None
+
+
+def monotonic_ranges(
+    frame: pd.DataFrame,
+    column: str,
+) -> list[tuple[int, int]]:
+    """Return inclusive positional ranges for consecutive increasing values."""
+    positions = frame.index.to_numpy()
+    values = pd.to_numeric(frame[column], errors="raise").to_numpy()
+    split_points = np.flatnonzero(np.diff(values) <= 0) + 1
+    return [
+        (int(chunk[0]), int(chunk[-1]))
+        for chunk in np.split(positions, split_points)
+        if len(chunk)
+    ]
+
+
+def synchronize_axes(
+    axes: Any,
+    *,
+    x: bool = True,
+    y: bool = True,
+    share_x: bool | None = None,
+    share_y: bool | None = None,
+) -> None:
+    """Use common limits for a collection of Matplotlib axes.
+
+    ``share_x`` and ``share_y`` are explicit aliases for ``x`` and ``y``.
+    When provided, they take precedence and mirror Matplotlib's ``sharex``
+    and ``sharey`` terminology.
+    """
+    if share_x is not None:
+        x = share_x
+    if share_y is not None:
+        y = share_y
+
+    axes = np.asarray(axes, dtype=object).reshape(-1).tolist()
+    if not axes:
+        return
+
+    if x:
+        x_limits = [axis.get_xlim() for axis in axes]
+        x_min = min(limit[0] for limit in x_limits)
+        x_max = max(limit[1] for limit in x_limits)
+        for axis in axes:
+            axis.set_xlim(x_min, x_max)
+
+    if y:
+        y_limits = [axis.get_ylim() for axis in axes]
+        y_min = min(limit[0] for limit in y_limits)
+        y_max = max(limit[1] for limit in y_limits)
+        for axis in axes:
+            axis.set_ylim(y_min, y_max)
 
 
 class DataPlot:
@@ -155,6 +215,28 @@ class DataPlot:
         """Return all available combined-column names."""
         return list(self.combined_df.columns)
 
+    def _copy_with_index(self, selected_index: pd.Index) -> "DataPlot":
+        """Return a filtered copy while preserving derived combined columns."""
+        filtered_input = self.input_df.loc[
+            self.input_df.index.intersection(selected_index)
+        ].copy()
+        filtered_output = self.output_df.loc[
+            self.output_df.index.intersection(selected_index)
+        ].copy()
+
+        result = DataPlot(
+            input_df=filtered_input,
+            output_df=filtered_output,
+            folder=self.folder,
+        )
+        metadata_index = self.combined_df.index.astype(str).str.lower().isin(
+            METADATA_ROW_NAMES
+        )
+        result.combined_df = self.combined_df.loc[
+            metadata_index | self.combined_df.index.isin(selected_index)
+        ].copy()
+        return result
+
     def filter_rows(
         self,
         filters: dict[str, list[Any] | tuple[Any, ...] | set[Any]],
@@ -174,28 +256,16 @@ class DataPlot:
             string-vs-numeric storage differences.
         """
         if not filters:
-            return DataPlot(
-                input_df=self.input_df.copy(),
-                output_df=self.output_df.copy(),
-                folder=self.folder,
-            )
+            return self._copy_with_index(self.combined_df.index)
 
         if self.combined_df.empty:
-            return DataPlot(
-                input_df=self.input_df.copy(),
-                output_df=self.output_df.copy(),
-                folder=self.folder,
-            )
+            return self._copy_with_index(self.combined_df.index)
 
         plot_df = self.combined_df.copy()
         plot_df = plot_df.loc[~plot_df.index.astype(str).str.lower().isin(METADATA_ROW_NAMES)]
 
         if plot_df.empty:
-            return DataPlot(
-                input_df=self.input_df.iloc[0:0].copy(),
-                output_df=self.output_df.iloc[0:0].copy(),
-                folder=self.folder,
-            )
+            return self._copy_with_index(plot_df.index)
 
         mask = pd.Series(True, index=plot_df.index)
 
@@ -216,14 +286,28 @@ class DataPlot:
 
         selected_index = plot_df.index[mask]
 
-        filtered_input = self.input_df.loc[self.input_df.index.intersection(selected_index)].copy()
-        filtered_output = self.output_df.loc[self.output_df.index.intersection(selected_index)].copy()
+        return self._copy_with_index(selected_index)
 
-        return DataPlot(
-            input_df=filtered_input,
-            output_df=filtered_output,
-            folder=self.folder,
-        )
+    def where(self, predicate: Callable[[pd.DataFrame], pd.Series]) -> "DataPlot":
+        """Return a new ``DataPlot`` containing rows selected by ``predicate``.
+
+        Use ``filter_rows`` for exact categorical selections and this method for
+        arbitrary conditions such as numeric ranges. The source object is not
+        modified.
+        """
+        plot_df = self.combined_df.copy()
+        plot_df = plot_df.loc[~plot_df.index.astype(str).str.lower().isin(METADATA_ROW_NAMES)]
+
+        if plot_df.empty:
+            return self._copy_with_index(plot_df.index)
+
+        mask = predicate(plot_df)
+        if not isinstance(mask, pd.Series):
+            raise TypeError("predicate must return a pandas Series")
+
+        mask = mask.reindex(plot_df.index, fill_value=False).fillna(False).astype(bool)
+        selected_index = plot_df.index[mask]
+        return self._copy_with_index(selected_index)
 
     def assert_columns_exist(self, columns: list[str]) -> None:
         """Raise KeyError when one or more columns are not available."""
@@ -347,7 +431,8 @@ class DataPlot:
         df = df.loc[~df.index.astype(str).str.lower().isin(METADATA_ROW_NAMES)]
         df[x_key] = pd.to_numeric(df[x_key], errors="coerce")
         df[y_key] = pd.to_numeric(df[y_key], errors="coerce")
-        df = df.replace([np.inf, -np.inf], np.nan)
+        df[x_key] = df[x_key].mask(np.isinf(df[x_key]))
+        df[y_key] = df[y_key].mask(np.isinf(df[y_key]))
         df = df.dropna(subset=[x_key, y_key, color_key, style_key])
         return df
 
@@ -357,17 +442,35 @@ class DataPlot:
         color_key: Any,
         style_key: Any,
         settings: PlotSettings,
-    ) -> tuple[list[Any], list[Any], dict[Any, Any], dict[Any, str]]:
+    ) -> tuple[
+        list[Any],
+        list[Any],
+        dict[Any, Any],
+        dict[Any, str],
+        dict[Any, str | None],
+    ]:
         """Create ordered color/style values and corresponding matplotlib maps."""
         color_values = sorted(df[color_key].unique(), key=self._sort_key)
         style_values = sorted(df[style_key].unique(), key=self._sort_key)
 
-        cmap = plt.get_cmap(settings.color_map_name, len(color_values))
-        color_map = {value: cmap(i) for i, value in enumerate(color_values)}
+        if settings.color_map is not None:
+            missing_colors = [value for value in color_values if value not in settings.color_map]
+            if missing_colors:
+                raise ValueError(
+                    f"Custom color map is missing values: {missing_colors}"
+                )
+            color_map = {
+                value: settings.color_map[value] for value in color_values
+            }
+        else:
+            cmap = plt.get_cmap(settings.color_map_name, len(color_values))
+            color_map = {value: cmap(i) for i, value in enumerate(color_values)}
 
-        linestyles = list(settings.line_styles) if settings.line_styles else ["-"]
-        style_map = {value: linestyles[i % len(linestyles)] for i, value in enumerate(style_values)}
-        return color_values, style_values, color_map, style_map
+        line_styles = list(settings.line_styles) if settings.line_styles else ["-"]
+        marker_styles = list(settings.marker_styles) if settings.marker_styles else [None]
+        line_map = {value: line_styles[i % len(line_styles)] for i, value in enumerate(style_values)}
+        marker_map = {value: marker_styles[i % len(marker_styles)] for i, value in enumerate(style_values)}
+        return color_values, style_values, color_map, line_map, marker_map
 
     def _add_legends(
         self,
@@ -376,6 +479,7 @@ class DataPlot:
         style_values: list[Any],
         color_map: dict[Any, Any],
         style_map: dict[Any, str],
+        marker_map: dict[Any, str | None],
         color_title: str,
         style_title: str,
         color_unit: str | None,
@@ -392,9 +496,7 @@ class DataPlot:
                     [0],
                     [0],
                     color=color_map[value],
-                    marker=settings.marker,
                     lw=2,
-                    ms=settings.marker_size,
                     label=f"{self._fmt_legend_value(value)}{color_suffix}",
                 )
                 for value in color_values
@@ -412,10 +514,15 @@ class DataPlot:
                 Line2D(
                     [0],
                     [0],
-                    color="black",
+                    color=settings.style_legend_color,
                     linestyle=cast(Any, style_map[value]),
+                    marker=cast(Any, marker_map[value]),
                     lw=2,
-                    label=f"{self._fmt_legend_value(value)}{style_suffix}",
+                    label=(
+                        settings.style_value_labels.get(value, str(value))
+                        if settings.style_value_labels is not None
+                        else self._fmt_legend_value(value)
+                    ) + style_suffix,
                 )
                 for value in style_values
             ]
@@ -466,7 +573,9 @@ class DataPlot:
             return
 
         # Build color and style maps for the unique values in the filtered dataframe.
-        color_values, style_values, color_map, style_map = self._build_style_maps(df, color_key, style_key, settings)
+        color_values, style_values, color_map, style_map, marker_map = self._build_style_maps(
+            df, color_key, style_key, settings
+        )
 
         # Plot each group of (color, style) values as a separate line on the axis.
         for (cval, sval), g in df.groupby([color_key, style_key], sort=True):
@@ -474,11 +583,19 @@ class DataPlot:
             ax.plot(
                 g[x_key].to_numpy(float),
                 g[y_key].to_numpy(float),
-                marker=settings.marker,
-                ms=settings.marker_size,
                 lw=settings.line_width,
-                color=color_map[cval],
+                color=(
+                    to_rgba(color_map[cval], settings.line_alpha)
+                    if settings.line_alpha is not None
+                    else color_map[cval]
+                ),
                 linestyle=style_map[sval],
+                marker=marker_map[sval],
+                markerfacecolor=(
+                    to_rgba(color_map[cval], settings.marker_alpha)
+                    if settings.marker_alpha is not None
+                    else color_map[cval]
+                ),
             )
 
         # Configure axis scales, labels, title, and grid based on settings and overrides.
@@ -498,6 +615,7 @@ class DataPlot:
             style_values=style_values,
             color_map=color_map,
             style_map=style_map,
+            marker_map=marker_map,
             color_title=color_title,
             style_title=style_title,
             color_unit=color_unit,
@@ -508,6 +626,202 @@ class DataPlot:
         # Apply tight layout to the figure if enabled in settings.
         if settings.use_tight_layout:
             plt.tight_layout()
+
+    def stacked_y_over_x(
+        self,
+        ax: Axes,
+        y_cols: tuple[str, ...],
+        *,
+        x_col: str = "freq",
+        filters: dict[str, list[Any] | tuple[Any, ...] | set[Any]] | None = None,
+        colors: tuple[Any, ...] = (),
+        labels: tuple[str, ...] = (),
+        alpha: float = 0.35,
+    ) -> list[Patch]:
+        """Plot multiple quantities as a stacked area over ``x_col``."""
+        if not y_cols:
+            return []
+        if colors and len(colors) != len(y_cols):
+            raise ValueError("colors must match the number of y_cols")
+        if labels and len(labels) != len(y_cols):
+            raise ValueError("labels must match the number of y_cols")
+
+        source = self.filter_rows(filters) if filters else self
+        x_key = source._resolve_column_key(x_col)
+        y_keys = [source._resolve_column_key(column) for column in y_cols]
+        df = source.combined_df.copy()
+        df = df.loc[~df.index.astype(str).str.lower().isin(METADATA_ROW_NAMES)]
+        df[x_key] = pd.to_numeric(df[x_key], errors="coerce")
+        for y_key in y_keys:
+            df[y_key] = pd.to_numeric(df[y_key], errors="coerce")
+        df = df.dropna(subset=[x_key, *y_keys]).sort_values(x_key)
+        if df.empty:
+            return []
+
+        effective_colors = colors or tuple(f"C{index}" for index in range(len(y_cols)))
+        effective_labels = labels or y_cols
+        ax.stackplot(
+            df[x_key].to_numpy(float),
+            *(df[y_key].to_numpy(float) for y_key in y_keys),
+            colors=effective_colors,
+            alpha=alpha,
+        )
+        return [
+            Patch(facecolor=color, alpha=alpha, label=label)
+            for color, label in zip(effective_colors, effective_labels)
+        ]
+
+    def measurement_vs_simulation(
+        self,
+        ax: Axes,
+        measurement_df: pd.DataFrame,
+        measurement_groups: Mapping[str, Mapping[str, Any]],
+        *,
+        y_col: str = "p_loss",
+        x_col: str = "freq",
+        color_col: str = "w",
+        style_col: str = "b_mean",
+        measurement_x_col: str = "f",
+        measurement_y_col: str = "p_total",
+        measurement_range_offset: int = 0,
+        filters: dict[str, list[Any] | tuple[Any, ...] | set[Any]] | None = None,
+        settings: PlotSettings | None = None,
+        text_overrides: PlotTextOverrides | None = None,
+        measurement_legend_title: str = "Measurements",
+        measurement_legend_anchor: tuple[float, float] = (1.02, 0),
+        measurement_legend_loc: str = "lower left",
+        measurement_line_alpha: float | None = None,
+        measurement_marker_alpha: float | None = None,
+        show_simulation_color_legend: bool = False,
+        show_simulation_style_legend: bool = True,
+        show_measurement_legend: bool = True,
+        show_x_label: bool = True,
+        show_y_label: bool = True,
+    ) -> None:
+        """Plot simulation data together with grouped measurement series.
+
+        ``measurement_groups`` maps display labels to dictionaries containing
+        ``ranges`` of inclusive positional row pairs and Matplotlib style
+        values such as ``color``, ``markerstyle`` and ``linestyle``.
+        ``measurement_range_offset`` converts those row numbers to positions
+        in ``measurement_df``; for one-based ranges with two header rows use
+        ``-2``.
+
+        Comparison-specific legends and labels are controlled here instead of
+        by the generic simulation settings. By default, the simulation color
+        legend is hidden because it commonly represents the subplot variable,
+        while the style and measurement legends remain visible.
+        """
+        simulation_settings = replace(
+            settings or PlotSettings(),
+            show_color_legend=show_simulation_color_legend,
+            show_style_legend=show_simulation_style_legend,
+        )
+        self.y_over_x_with_color_and_style(
+            ax=ax,
+            y_col=y_col,
+            x_col=x_col,
+            color_col=color_col,
+            style_col=style_col,
+            filters=filters,
+            settings=simulation_settings,
+            text_overrides=text_overrides,
+        )
+
+        if not show_x_label:
+            ax.set_xlabel("")
+        if not show_y_label:
+            ax.set_ylabel("")
+
+        measurement = measurement_df.copy()
+        measurement[measurement_x_col] = pd.to_numeric(
+            measurement[measurement_x_col], errors="coerce"
+        )
+        measurement[measurement_y_col] = pd.to_numeric(
+            measurement[measurement_y_col], errors="coerce"
+        )
+
+        legend_handles = []
+        for label, group in measurement_groups.items():
+            line_alpha = group.get("line_alpha", measurement_line_alpha)
+            marker_alpha = group.get("marker_alpha", measurement_marker_alpha)
+            marker_color = group.get("color", "black")
+            legend_handles.append(
+                Line2D(
+                    [0],
+                    [0],
+                    color=(
+                        to_rgba(marker_color, line_alpha)
+                        if line_alpha is not None
+                        else marker_color
+                    ),
+                    linestyle=group.get("linestyle", "-"),
+                    marker=group.get("markerstyle"),
+                    markerfacecolor=(
+                        to_rgba(marker_color, marker_alpha)
+                        if marker_alpha is not None
+                        else marker_color
+                    ),
+                    markeredgecolor=group.get("markeredgecolor", "black"),
+                    markeredgewidth=group.get("markeredgewidth", 0.8),
+                    label=label,
+                )
+            )
+            for first, last in group["ranges"]:
+                start = first + measurement_range_offset
+                stop = last + measurement_range_offset + 1
+                series = measurement.iloc[start:stop].dropna(
+                    subset=[measurement_x_col, measurement_y_col]
+                )
+                ax.plot(
+                    series[measurement_x_col],
+                    series[measurement_y_col],
+                    group.get("linestyle", "-"),
+                    color=(
+                        to_rgba(marker_color, line_alpha)
+                        if line_alpha is not None
+                        else marker_color
+                    ),
+                    marker=group.get("markerstyle"),
+                    markerfacecolor=(
+                        to_rgba(marker_color, marker_alpha)
+                        if marker_alpha is not None
+                        else marker_color
+                    ),
+                    markeredgecolor=group.get("markeredgecolor", "black"),
+                    markeredgewidth=group.get("markeredgewidth", 0.8),
+                )
+
+        if show_measurement_legend:
+            current_legend = ax.get_legend()
+            if current_legend is not None:
+                ax.add_artist(current_legend)
+            ax.legend(
+                handles=legend_handles,
+                title=measurement_legend_title,
+                bbox_to_anchor=measurement_legend_anchor,
+                loc=measurement_legend_loc,
+            )
+
+    @staticmethod
+    def measurement_legend_handles(
+        measurement_groups: Mapping[str, Mapping[str, Any]],
+    ) -> list[Line2D]:
+        """Create legend handles for measurement groups."""
+        return [
+            Line2D(
+                [0],
+                [0],
+                color=group["color"],
+                linestyle=group["linestyle"],
+                marker=group["markerstyle"],
+                markerfacecolor=group["color"],
+                markeredgecolor="black",
+                markeredgewidth=0.8,
+                label=label,
+            )
+            for label, group in measurement_groups.items()
+        ]
 
     def ratio_plot(
         self,
@@ -582,7 +896,7 @@ class DataPlot:
         if df.empty:
             return
 
-        color_values, style_values, color_map, style_map = self._build_style_maps(
+        color_values, style_values, color_map, style_map, marker_map = self._build_style_maps(
             df,
             color_key,
             style_key,
@@ -607,11 +921,15 @@ class DataPlot:
             ax.plot(
                 merged[x_key].to_numpy(float),
                 ratio,
-                marker=settings.marker,
-                ms=settings.marker_size,
                 lw=settings.line_width,
                 color=color_map[cval],
                 linestyle=style_map[sval],
+                marker=marker_map[sval],
+                markerfacecolor=(
+                    to_rgba(color_map[cval], settings.marker_alpha)
+                    if settings.marker_alpha is not None
+                    else None
+                ),
             )
             has_any_line = True
 
@@ -633,6 +951,7 @@ class DataPlot:
             style_values=style_values,
             color_map=color_map,
             style_map=style_map,
+            marker_map=marker_map,
             color_title=color_title,
             style_title=style_title,
             color_unit=color_unit,
