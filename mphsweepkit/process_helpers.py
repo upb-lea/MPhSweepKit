@@ -373,21 +373,24 @@ def get_list_of_col_names(df: pd.DataFrame, list_internal_idx: list[int]) -> lis
 
 def get_geom_param_from_idx(input_df: pd.DataFrame, geometry_idx: int, param_name: str) -> float:
     """
-    Return one geometric input parameter value for a given geometry index. Ensures the value is a real number.
+    Return the first parameter value for a given geometry_idx. Ensures the value is a real number.
 
-    :param input_df: DataFrame containing the input parameters.
-    :param geometry_idx: The index of the geometry in the input DataFrame.
+    :param input_df: DataFrame containing the input parameters and a geometry_idx column.
+    :param geometry_idx: The geometry identifier to match in the geometry_idx column.
     :param param_name: The name of the parameter to retrieve.
     :return: The value of the specified parameter for the given geometry index.
     """
-    if geometry_idx not in input_df.index:
-        raise KeyError(f"geometry_idx {geometry_idx} not found in input_df index.")
+    if "geometry_idx" not in input_df.columns:
+        raise KeyError("Column 'geometry_idx' not found in input_df.")
     if param_name not in input_df.columns:
         raise KeyError(
             f"Parameter '{param_name}' not found. Available: {list(input_df.columns)}"
         )
 
-    value = input_df.loc[geometry_idx, param_name]
+    matches = input_df.loc[input_df["geometry_idx"] == geometry_idx, param_name]
+    if matches.empty:
+        raise KeyError(f"geometry_idx {geometry_idx} not found in input_df.")
+    value = matches.iloc[0]
 
     if isinstance(value, Real):
         return float(value)

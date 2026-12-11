@@ -9,6 +9,21 @@
         "unit": "V/m",
         "label": "Electric Field"
     },
+    "norm_j": {
+        "expression": "mf.normJ + mf.normD*2*pi*mf.freq",
+        "unit": "A/m^2",
+        "label": "Current Density"
+    },
+    "mu_real": {
+        "expression": "real(mf.Bphi / mf.Hphi  / mu0_const)",
+        "unit": "",
+        "label": "Rel. Permeability (real part)"
+    },
+    "mu_imag": {
+        "expression": "-imag(mf.Bphi / mf.Hphi  / mu0_const)",
+        "unit": "",
+        "label": "Rel. Permeability (imaginary part)"
+    },
     "mu_r": {
         "expression": "mf.Bphi / mf.Hphi / mu0_const",
         "unit": "1",
