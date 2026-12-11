@@ -28,5 +28,15 @@
         "expression": "intopFlux(mf.Qrh)/A_eff",
         "unit": "W /m^3",
         "label": "$p_\\mathrm{el}$"
+    },
+    "i_1": {
+        "expression": "intopLength(current_sheet)",
+        "unit": "A",
+        "label": "$i_1$"
+    },
+    "v_2": {
+        "expression": "2*pi*mf.freq * abs(intopFlux(mf.Bphi))",
+        "unit": "V",
+        "label": "$v_2$"
     }
 }
