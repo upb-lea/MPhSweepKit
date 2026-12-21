@@ -115,6 +115,22 @@ run simulations or verify local field values.
 Checking requested average flux densities against these bounds does not ensure
 that every local COMSOL field value is within the permeability grid.
 
+Toroid material-dependent example
+---------------------------------
+
+The ``examples/studies/toroid_cross_section`` run notebook solves one
+rectangular group per material, using common permeability/permittivity bounds
+for candidates and linear interpolation-function extrapolation. Local fields
+outside the material grids therefore use extrapolated material values. Each
+group has its own solved model and global CSVs under
+``material_results/run_001/<material>/``; choose a fresh run directory to avoid
+overwriting an earlier run. A failed group stops execution and leaves completed
+groups intact. Local fields or solver iterations can still exceed the grids.
+
+Select the same run and a completed material in the post-processing notebook;
+repeat it for other groups. Its field exports and the plotting notebook use that
+group's own indices and folders. N49's common grid ends at 1.2 MHz.
+
 Typical workflow 
 -------------------
 
