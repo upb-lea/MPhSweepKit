@@ -12,7 +12,11 @@ from .meta_names import METADATA_ROW_NAMES, ALLOWED_SWEEP_TYPES
 
 # Imports from the sweep_... modules
 from mphsweepkit.sweep_cascade import get_cascaded_dataset
-from mphsweepkit.sweep_get_set import set_material_sweep, set_parametric_sweep
+from mphsweepkit.sweep_get_set import (
+    set_frequency_sweep,
+    set_material_sweep,
+    set_parametric_sweep,
+)
 from mphsweepkit.process_helpers import load_post_processing_exprs
 
 
@@ -305,14 +309,7 @@ class CascadedSweepModel:
             if len(parts) < 3 or parts[0] != "matsw":
                 continue
 
-            component_tag, switch_tag = parts[-2:]
-            materials = self._get_component_materials(component_tag)
-            switch_material = materials.get(switch_tag)
-            switch_features = switch_material.feature()
-            material_names = [
-                str(switch_features.get(feature_tag).label())
-                for feature_tag in switch_features.tags()
-            ]
+            material_names = self._get_switch_material_names(parameter_name)
             if not material_names:
                 continue
 
@@ -337,6 +334,15 @@ class CascadedSweepModel:
     def _get_component_materials(self, component_tag: str = "comp1"):
         """Return the COMSOL material list for a component."""
         return self.model.java.component(component_tag).material()
+
+    def _get_switch_material_names(self, parameter_name: str) -> list[str]:
+        parts = parameter_name.split(".")
+        if len(parts) < 3 or parts[0] != "matsw":
+            raise ValueError(f"Invalid material-switch parameter: {parameter_name!r}")
+        component_tag, switch_tag = parts[-2:]
+        materials = self._get_component_materials(component_tag)
+        features = materials.get(switch_tag).feature()
+        return [str(features.get(tag).label()) for tag in features.tags()]
 
     def _resolve_material(self, material: str, component_tag: str = "comp1"):
         """Resolve a material or material-switch feature by tag or label."""
@@ -597,24 +603,42 @@ class CascadedSweepModel:
         self,
         sweep_name: str,
         material_names: list[str],
-        material_values: list[list[float]] | np.ndarray,
-        sweep_type: str = "filled",
     ):
-        """Set the data for a specific material sweep."""
+        """Set a single-switch material sweep using its material labels."""
         if sweep_name not in self.sweep_loop_levels:
             raise ValueError(f"Sweep name '{sweep_name}' not found in the model.")
         sweep_index = self.sweep_loop_levels.index(sweep_name)
+        node = self.sweep_loop_nodes[sweep_index]
+        if node.type() != "MaterialSweep":
+            raise ValueError(f"Sweep '{sweep_name}' is not a material sweep.")
+        if not isinstance(material_names, list) or not material_names:
+            raise ValueError("material_names must be a non-empty list of material labels.")
+        if any(not isinstance(name, str) or not name for name in material_names):
+            raise ValueError("Each material name must be a non-empty string.")
 
-        if sweep_type == "sparse" and any(len(row) != len(material_values[0]) for row in material_values):
-            raise ValueError(
-                "For 'sparse' sweeps, all material value rows must have the same length."
-            )
+        parameter_names = node.property("pname")
+        if isinstance(parameter_names, str):
+            parameter_names = [parameter_names]
+        if parameter_names is None or len(parameter_names) != 1:
+            raise ValueError("The material sweep must reference exactly one material switch.")
+        parameter_name = str(parameter_names[0])
+        available_names = self._get_switch_material_names(parameter_name)
+        indices = []
+        for name in material_names:
+            matches = [
+                index + 1 for index, label in enumerate(available_names) if label == name
+            ]
+            if not matches:
+                raise ValueError(f"Material '{name}' is not in switch '{parameter_name}'.")
+            if len(matches) > 1:
+                raise ValueError(f"Material '{name}' is ambiguous in switch '{parameter_name}'.")
+            indices.append(matches[0])
 
         set_material_sweep(
-            sweep_node=self.sweep_loop_nodes[sweep_index],
-            material_names=material_names,
-            material_values=[np.asarray(row, dtype=np.float64) for row in material_values],
-            sweep_type=sweep_type,
+            sweep_node=node,
+            material_names=[parameter_name],
+            material_values=[np.asarray(indices, dtype=np.float64)],
+            sweep_type="filled",
         )
 
         self._update_data_from_model()
@@ -649,10 +673,27 @@ class CascadedSweepModel:
         self._update_data_from_model()
         self.add_numbering_of_geometries_to_input_data()
 
+    def set_frequency_sweep(
+        self,
+        sweep_name: str,
+        frequency_values: list[float] | np.ndarray,
+        frequency_unit: str = "Hz",
+    ) -> None:
+        """Set a frequency sweep and refresh the input and output tables."""
+        if sweep_name not in self.sweep_loop_levels:
+            raise ValueError(f"Sweep name '{sweep_name}' not found in the model.")
+        values = np.asarray(frequency_values, dtype=np.float64)
+        if values.ndim != 1 or values.size == 0 or not np.isfinite(values).all():
+            raise ValueError("Frequency values must be a non-empty, finite 1D sequence.")
+        node = self.sweep_loop_nodes[self.sweep_loop_levels.index(sweep_name)]
+        set_frequency_sweep(node, values, frequency_unit)
+        self._update_data_from_model()
+
     # Simulation
     def simulate(self):
         """Run the cascaded sweep simulation."""
 
+        previous_datasets = set(self.model.datasets())
         if self.sweep_loop_types[0] == "BatchSweep":
             absolute_path_to_batch_dir = Path(self.dir_batch_data).absolute()
             self.sweep_loop_nodes[0].property(
@@ -668,16 +709,25 @@ class CascadedSweepModel:
             pass
         self.model.solve(self.study_name)
 
-        # Give the computed dataset a defined name
-        # TODO: instead of renaming the last dataset, catch the actual dataset name
-        #       from the model and rename it to the desired name
-        # TODO: Check if the dataset already exists and handle it (e.g., rename or overwrite)
-        self._rename_last_dataset(self.solution_dataset_name)
+        self._rename_last_dataset(self.solution_dataset_name, previous_datasets)
 
-    def _rename_last_dataset(self, new_name: str):
+    def _rename_last_dataset(self, new_name: str, previous_datasets: set[str]):
         """Rename the last dataset in the model."""
-        last_dataset = self.model / "datasets" / self.model.datasets()[-1]
-        last_dataset.rename(new_name)
+        datasets = self.model.datasets()
+        created = [name for name in datasets if name not in previous_datasets]
+        if not datasets:
+            raise RuntimeError("The simulation did not produce a dataset.")
+        target = created[-1] if created else datasets[-1]
+        if target == new_name:
+            return
+        if new_name in datasets:
+            index = 1
+            while f"{new_name} (previous {index})" in datasets:
+                index += 1
+            old_dataset = self.model / "datasets" / new_name
+            old_dataset.rename(f"{new_name} (previous {index})")
+        dataset = self.model / "datasets" / target
+        dataset.rename(new_name)
 
     # Post processing of global data
     def post_process_globals(self, post_processing_exprs: dict[str, dict[str, str]]):
