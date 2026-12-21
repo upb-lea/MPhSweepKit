@@ -41,9 +41,55 @@ supplying switch indices:
 
     csm.set_material_sweep("Material Sweep", ["N95 (LEA_MTB)", "N49 (LEA_MTB)"])
 
-The previous ``material_values`` argument is no longer supported. The selected
-study node must reference exactly one material switch. Unknown or ambiguous
-material labels raise an error.
+The previous ``material_values`` argument is no longer supported. For a node
+with multiple switches, provide each qualified switch parameter and choose
+paired (``sparse``) or Cartesian (``filled``) selections:
+
+::
+
+    csm.set_material_sweep(
+        "Material Sweep",
+        {
+            "matsw.comp1.core1": ["N95 (LEA_MTB)", "N49 (LEA_MTB)"],
+            "matsw.comp1.core2": ["N49 (LEA_MTB)", "N95 (LEA_MTB)"],
+        },
+        sweep_type="sparse",
+    )
+
+Sparse selections require equally sized lists. Unknown or ambiguous labels
+raise an error. When setting material properties or function paths, pass
+``switch_tag="core1"`` (and ``component_tag`` when needed) to disambiguate
+the same label in different switches.
+
+The input dataframe records each switch's numeric COMSOL value, label
+(``<switch>_name``), and feature tag (``<switch>_tag``). After a successful
+solve, save the model and the verified input dataframe together:
+
+::
+
+    csm.simulate()
+    model.save("solved.mph")
+    csm.save_global_data()
+
+``save_global_data()`` replaces both CSVs. Immediately after a solve the output
+table is empty until global post-processing is run; saving then clears any
+previous output rather than pairing it with the new input.
+
+When loading the solved model in a later session, construct a new
+``CascadedSweepModel`` with the same ``data_dir`` and call
+``csm.load_solved_input_data()`` before post-processing or field export.
+It checks the saved input against the current model and verifies material
+indices against the solution. Older inputs without a verified snapshot must be
+re-solved before new post-processing; existing exported results remain usable.
+Keep the model and its input/output CSVs together: the dataframe is not bound
+to a particular model file and does not prove that material definitions have
+not changed while retaining the same tags and labels.
+
+Plots must filter or group by every varying material switch. For field
+selection, pass ``require_unique=True`` to ``get_internal_idx_from_filters``
+to reject ambiguous matches. Automatic field-loop selection currently supports
+only one material switch. Multiple switches require manually verified COMSOL
+loop selection; automatic export raises an error instead of guessing.
 
 Set frequency values with an explicit unit using, for example,
 ``csm.set_frequency_sweep("Frequency Sweep", [100, 200, 750], "kHz")``.

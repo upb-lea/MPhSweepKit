@@ -1,6 +1,7 @@
 """Provides the class to perform a cascaded sweep on a COMSOL model accessed via the MPh API."""
 
 from typing import Optional, TypedDict, NotRequired, Any, Literal
+from collections.abc import Mapping
 import warnings
 from pathlib import Path
 import pandas as pd
@@ -77,6 +78,8 @@ class CascadedSweepModel:
         # ... output data (post-processing results -> initially empty)
         self.input_data: Optional[pd.DataFrame] = None
         self.output_data: pd.DataFrame = pd.DataFrame()
+        self._material_snapshot_verified = False
+        self._solved_input_data: pd.DataFrame | None = None
         self._update_data_from_model()
 
     @property
@@ -173,6 +176,8 @@ class CascadedSweepModel:
 
         This method is called automatically when a CascadedSweepModel is initialized or when sweep data is updated.
         """
+        self._material_snapshot_verified = False
+        self._solved_input_data = None
         list_of_sweep_properties = [node.properties() for node in self.sweep_loop_nodes]
 
         input_data, unit_map, sweep_map = get_cascaded_dataset(
@@ -201,8 +206,8 @@ class CascadedSweepModel:
         # Input table changed -> reset outputs to aligned empty frame
         self._reset_outputs_to_inputs_index()
 
-        # Store derived material labels with post-processing output data.
-        self.add_material_names_to_output_data()
+        # Record the current switch mapping as part of the input configuration.
+        self.add_material_metadata_to_input_data()
 
         # Add geometry_idx and internal_idx columns to the input data
         self.add_numbering_of_geometries_to_input_data()
@@ -285,82 +290,202 @@ class CascadedSweepModel:
             f"New shape: {self.input_data.shape}"
         )
 
-    def add_material_names_to_output_data(self):
-        """Add derived material-name columns to output data."""
-
+    def add_material_metadata_to_input_data(self) -> None:
+        """Record switch labels and feature tags alongside their numeric values."""
         if self.input_data is None or not isinstance(self.input_data.columns, pd.MultiIndex):
-            return
+            raise ValueError("Material metadata requires input data with MultiIndex columns.")
 
-        group_values = (
-            self.input_data.columns.get_level_values("group")
-            .astype(str)
-            .str.strip()
-            .str.casefold()
-        )
-        material_columns = [
-            column
-            for column, group in zip(self.input_data.columns, group_values)
-            if group == "material sweep"
-        ]
-
-        for material_column in material_columns:
-            parameter_name = str(material_column[0])
-            parts = parameter_name.split(".")
-            if len(parts) < 3 or parts[0] != "matsw":
+        seen: set[str] = set()
+        for node, sweep_type in zip(self.sweep_loop_nodes, self.sweep_loop_types):
+            if sweep_type != "MaterialSweep":
                 continue
-
-            material_names = self._get_switch_material_names(parameter_name)
-            if not material_names:
-                continue
-
-            material_name_column = (
-                f"{parameter_name}_name",
-                "",
-                "Derived Metadata",
-            )
-            material_indices = pd.to_numeric(
-                self.input_data[material_column], errors="coerce"
-            )
-            self.output_data[material_name_column] = material_indices.map(
-                lambda value, material_names=material_names: (
-                    material_names[int(value) - 1]
-                    if pd.notna(value)
-                    and float(value).is_integer()
-                    and 1 <= int(value) <= len(material_names)
-                    else None
-                )
-            )
+            parameters = node.property("pname")
+            if isinstance(parameters, str):
+                parameters = [parameters]
+            for parameter in parameters:
+                parameter = str(parameter)
+                if parameter in seen:
+                    raise ValueError(f"Material switch '{parameter}' is swept more than once.")
+                seen.add(parameter)
+                columns = [column for column in self.input_data.columns if column[0] == parameter]
+                if len(columns) != 1:
+                    raise ValueError(f"Expected exactly one input column for switch '{parameter}'.")
+                entries = self._get_switch_material_features(parameter)
+                values = pd.to_numeric(self.input_data[columns[0]], errors="coerce")
+                invalid = values.isna() | (values % 1 != 0) | (values < 1) | (values > len(entries))
+                if invalid.any():
+                    raise ValueError(
+                        f"Invalid material index for switch '{parameter}' at rows "
+                        f"{values.index[invalid].tolist()}."
+                    )
+                indices = values.astype(int) - 1
+                group = node.name()
+                self.input_data[(f"{parameter}_name", "", group)] = [
+                    entries[index][1] for index in indices
+                ]
+                self.input_data[(f"{parameter}_tag", "", group)] = [
+                    entries[index][0] for index in indices
+                ]
 
     def _get_component_materials(self, component_tag: str = "comp1"):
         """Return the COMSOL material list for a component."""
         return self.model.java.component(component_tag).material()
 
-    def _get_switch_material_names(self, parameter_name: str) -> list[str]:
+    def _get_switch_material_features(self, parameter_name: str) -> list[tuple[str, str]]:
         parts = parameter_name.split(".")
         if len(parts) < 3 or parts[0] != "matsw":
             raise ValueError(f"Invalid material-switch parameter: {parameter_name!r}")
         component_tag, switch_tag = parts[-2:]
         materials = self._get_component_materials(component_tag)
         features = materials.get(switch_tag).feature()
-        return [str(features.get(tag).label()) for tag in features.tags()]
+        return [(str(tag), str(features.get(tag).label())) for tag in features.tags()]
 
-    def _resolve_material(self, material: str, component_tag: str = "comp1"):
+    def _get_switch_material_names(self, parameter_name: str) -> list[str]:
+        return [name for _, name in self._get_switch_material_features(parameter_name)]
+
+    def _material_switch_parameters(self) -> list[str]:
+        parameters = []
+        for node, sweep_type in zip(self.sweep_loop_nodes, self.sweep_loop_types):
+            if sweep_type == "MaterialSweep":
+                names = node.property("pname")
+                if isinstance(names, str):
+                    names = [names]
+                parameters.extend(str(name) for name in names)
+        return parameters
+
+    @staticmethod
+    def _input_column(frame: pd.DataFrame, name: str) -> tuple:
+        columns = [column for column in frame.columns if column[0] == name]
+        if len(columns) != 1 or not isinstance(columns[0], tuple):
+            raise ValueError(f"Expected exactly one input column named '{name}'.")
+        return columns[0]
+
+    def _validate_material_mapping(self, frame: pd.DataFrame) -> list[tuple[str, pd.Series]]:
+        parameters = self._material_switch_parameters()
+        recorded = {
+            column[0]
+            for column in frame.columns
+            if isinstance(column, tuple) and isinstance(column[0], str)
+            and column[0].startswith("matsw.") and not column[0].endswith(("_name", "_tag"))
+        }
+        if len(set(parameters)) != len(parameters) or set(parameters) != recorded:
+            raise ValueError("Material switch parameters differ from the input snapshot.")
+        values_by_switch = []
+        for parameter in parameters:
+            values = pd.to_numeric(frame[self._input_column(frame, parameter)], errors="raise")
+            entries = self._get_switch_material_features(parameter)
+            invalid = values.isna() | (values % 1 != 0) | (values < 1) | (values > len(entries))
+            if invalid.any():
+                raise ValueError(f"Invalid material indices for switch '{parameter}'.")
+            indices = values.astype(int).to_numpy() - 1
+            expected_names = [entries[index][1] for index in indices]
+            expected_tags = [entries[index][0] for index in indices]
+            names = frame[self._input_column(frame, f"{parameter}_name")].tolist()
+            tags = frame[self._input_column(frame, f"{parameter}_tag")].tolist()
+            if names != expected_names or tags != expected_tags:
+                raise ValueError(f"Material mapping changed for switch '{parameter}'.")
+            values_by_switch.append((parameter, values))
+        return values_by_switch
+
+    def _verify_material_solution(self, frame: pd.DataFrame) -> None:
+        """Check recorded material identities against the model and solution."""
+        for parameter, values in self._validate_material_mapping(frame):
+            actual = np.asarray(
+                self.model.evaluate(parameter, unit="1", dataset=self.solution_dataset_name)
+            ).reshape(-1)
+            if actual.size != len(values) or not np.allclose(
+                actual, values.to_numpy(dtype=float), rtol=0, atol=1e-9
+            ):
+                raise ValueError(
+                    f"Solved material indices for switch '{parameter}' do not match the input snapshot."
+                )
+
+    def _require_verified_material_snapshot(self) -> None:
+        if self._material_switch_parameters():
+            if not self._material_snapshot_verified or self.input_data is None or self._solved_input_data is None:
+                raise ValueError(
+                    "Material snapshot is not verified. Simulate or load_solved_input_data() first."
+                )
+            if not self.input_data.equals(self._solved_input_data):
+                raise ValueError("Input data changed after the material snapshot was verified.")
+            self._verify_material_solution(self.input_data)
+
+    def load_solved_input_data(self, path: str | Path | None = None) -> None:
+        """Restore and verify an input dataframe saved after a successful solve."""
+        self._material_snapshot_verified = False
+        self._solved_input_data = None
+        if self.input_data is None:
+            raise ValueError("No current input data is available.")
+        source = Path(path) if path is not None else self.dir_global_data / "input_data.csv"
+        saved = pd.read_csv(source, header=[0, 1, 2], index_col=0, dtype=str, keep_default_na=False)
+        saved.columns = pd.MultiIndex.from_tuples(
+            [
+                tuple("" if str(value).startswith("Unnamed:") else str(value) for value in column)
+                for column in saved.columns
+            ],
+            names=list(METADATA_ROW_NAMES),
+        )
+        verified_column = ("material_snapshot_verified", "", "Provenance")
+        if saved.empty or verified_column not in saved or not saved[verified_column].str.lower().eq("true").all():
+            raise ValueError(
+                f"{source}: no verified material snapshot; rerun the simulation and save its input data."
+            )
+        saved = saved.drop(columns=[verified_column])
+        current = self.input_data.copy()
+        current.columns = pd.MultiIndex.from_tuples(
+            [
+                tuple("" if pd.isna(value) else str(value) for value in column)
+                for column in current.columns
+            ],
+            names=list(METADATA_ROW_NAMES),
+        )
+        if not saved.columns.equals(current.columns) or len(saved) != len(current):
+            raise ValueError(f"{source}: input columns or row count differ from the current model.")
+        if saved.index.astype(str).tolist() != current.index.astype(str).tolist():
+            raise ValueError(f"{source}: input row indices differ from the current model.")
+        for column in current.columns:
+            if pd.api.types.is_numeric_dtype(current[column]):
+                numeric = pd.to_numeric(saved[column], errors="raise")
+                if not np.allclose(numeric, current[column], rtol=1e-12, atol=1e-12):
+                    raise ValueError(f"{source}: input values differ for '{column[0]}'.")
+                saved[column] = numeric
+            elif saved[column].tolist() != current[column].astype(str).tolist():
+                raise ValueError(f"{source}: input values differ for '{column[0]}'.")
+        saved.index = self.input_data.index
+        self._verify_material_solution(saved)
+        self.input_data = saved
+        self._reset_outputs_to_inputs_index()
+        self._solved_input_data = saved.copy(deep=True)
+        self._material_snapshot_verified = True
+
+    def _resolve_material(
+        self, material: str, component_tag: str = "comp1", switch_tag: str | None = None
+    ):
         """Resolve a material or material-switch feature by tag or label."""
         materials = self._get_component_materials(component_tag)
-
-        for material_tag in materials.tags():
+        material_tags = [switch_tag] if switch_tag is not None else list(materials.tags())
+        matches = []
+        for material_tag in material_tags:
             material_entity = materials.get(material_tag)
-            if material in {str(material_tag), str(material_entity.label())}:
-                return material_entity
+            if switch_tag is None and material in {str(material_tag), str(material_entity.label())}:
+                matches.append(material_entity)
 
             for feature_tag in material_entity.feature().tags():
                 feature = material_entity.feature().get(feature_tag)
                 if material in {str(feature_tag), str(feature.label())}:
-                    return feature
+                    matches.append(feature)
 
-        raise KeyError(
-            f"Material '{material}' was not found in component '{component_tag}'."
-        )
+        if not matches:
+            raise KeyError(
+                f"Material '{material}' was not found in component '{component_tag}'"
+                + (f", switch '{switch_tag}'." if switch_tag else ".")
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Material '{material}' is ambiguous in component '{component_tag}'; "
+                "specify switch_tag or use a unique feature tag."
+            )
+        return matches[0]
 
     @staticmethod
     def _read_java_properties(entity) -> dict[str, Any]:
@@ -430,6 +555,7 @@ class CascadedSweepModel:
         self,
         material: str,
         component_tag: str = "comp1",
+        switch_tag: str | None = None,
     ) -> pd.DataFrame:
         """List the property groups available on a material.
 
@@ -437,7 +563,7 @@ class CascadedSweepModel:
         :meth:`get_material_properties` and
         :meth:`get_material_function_overview`.
         """
-        entity = self._resolve_material(material, component_tag)
+        entity = self._resolve_material(material, component_tag, switch_tag)
         property_groups = entity.propertyGroup()
         rows = []
         for group_tag in property_groups.tags():
@@ -461,6 +587,7 @@ class CascadedSweepModel:
         material: str,
         property_group: str | None = None,
         component_tag: str = "comp1",
+        switch_tag: str | None = None,
     ) -> pd.DataFrame:
         """List function tags and metadata for a material property group.
 
@@ -469,7 +596,7 @@ class CascadedSweepModel:
         required by :meth:`get_material_function_properties` and
         :meth:`set_material_function_property`.
         """
-        entity = self._resolve_material(material, component_tag)
+        entity = self._resolve_material(material, component_tag, switch_tag)
         property_groups = entity.propertyGroup()
         group_tags = (
             [property_group]
@@ -508,9 +635,10 @@ class CascadedSweepModel:
         material: str,
         property_group: str = "def",
         component_tag: str = "comp1",
+        switch_tag: str | None = None,
     ) -> dict[str, Any]:
         """Return all values in a material property group."""
-        entity = self._resolve_material(material, component_tag)
+        entity = self._resolve_material(material, component_tag, switch_tag)
         return self._read_java_properties(entity.propertyGroup(property_group))
 
     def set_material_property(
@@ -520,10 +648,13 @@ class CascadedSweepModel:
         value: Any,
         property_group: str = "def",
         component_tag: str = "comp1",
+        switch_tag: str | None = None,
     ) -> None:
         """Set one property on a material or material-switch feature."""
-        entity = self._resolve_material(material, component_tag)
+        entity = self._resolve_material(material, component_tag, switch_tag)
         entity.propertyGroup(property_group).set(property_name, value)
+        self._material_snapshot_verified = False
+        self._solved_input_data = None
 
     def get_material_function_properties(
         self,
@@ -531,9 +662,10 @@ class CascadedSweepModel:
         function_tag: str,
         property_group: str = "MagneticLosses",
         component_tag: str = "comp1",
+        switch_tag: str | None = None,
     ) -> dict[str, Any]:
         """Return all values of a function inside a material property group."""
-        entity = self._resolve_material(material, component_tag)
+        entity = self._resolve_material(material, component_tag, switch_tag)
         function = entity.propertyGroup(property_group).func().get(function_tag)
         return self._read_java_properties(function)
 
@@ -545,15 +677,18 @@ class CascadedSweepModel:
         value: Any,
         property_group: str = "MagneticLosses",
         component_tag: str = "comp1",
+        switch_tag: str | None = None,
     ) -> None:
         """Set one property on a material property-group function.
 
         For example, the filename of the N49 interpolation function can be
         changed with ``property_name="filename"`` and a string path value.
         """
-        entity = self._resolve_material(material, component_tag)
+        entity = self._resolve_material(material, component_tag, switch_tag)
         function = entity.propertyGroup(property_group).func().get(function_tag)
         function.set(property_name, value)
+        self._material_snapshot_verified = False
+        self._solved_input_data = None
 
     def set_material_function_path(
         self,
@@ -562,6 +697,7 @@ class CascadedSweepModel:
         material_path: str | Path,
         material_file_name: str,
         component_tag: str = "comp1",
+        switch_tag: str | None = None,
     ) -> None:
         """Set the filename of the first interpolation function in a property group.
 
@@ -572,6 +708,7 @@ class CascadedSweepModel:
             material=material,
             property_group=property_group,
             component_tag=component_tag,
+            switch_tag=switch_tag,
         )
         if function_overview.empty:
             raise ValueError(
@@ -596,49 +733,71 @@ class CascadedSweepModel:
             value=str(filename),
             property_group=property_group,
             component_tag=component_tag,
+            switch_tag=switch_tag,
         )
     
 
     def set_material_sweep(
         self,
         sweep_name: str,
-        material_names: list[str],
-    ):
-        """Set a single-switch material sweep using its material labels."""
+        material_names: list[str] | Mapping[str, list[str]],
+        sweep_type: Literal["sparse", "filled"] = "filled",
+    ) -> None:
+        """Set material labels for one or more switches in a sweep node."""
         if sweep_name not in self.sweep_loop_levels:
             raise ValueError(f"Sweep name '{sweep_name}' not found in the model.")
         sweep_index = self.sweep_loop_levels.index(sweep_name)
         node = self.sweep_loop_nodes[sweep_index]
         if node.type() != "MaterialSweep":
             raise ValueError(f"Sweep '{sweep_name}' is not a material sweep.")
-        if not isinstance(material_names, list) or not material_names:
-            raise ValueError("material_names must be a non-empty list of material labels.")
-        if any(not isinstance(name, str) or not name for name in material_names):
-            raise ValueError("Each material name must be a non-empty string.")
-
         parameter_names = node.property("pname")
         if isinstance(parameter_names, str):
             parameter_names = [parameter_names]
-        if parameter_names is None or len(parameter_names) != 1:
-            raise ValueError("The material sweep must reference exactly one material switch.")
-        parameter_name = str(parameter_names[0])
-        available_names = self._get_switch_material_names(parameter_name)
-        indices = []
-        for name in material_names:
-            matches = [
-                index + 1 for index, label in enumerate(available_names) if label == name
-            ]
-            if not matches:
-                raise ValueError(f"Material '{name}' is not in switch '{parameter_name}'.")
-            if len(matches) > 1:
-                raise ValueError(f"Material '{name}' is ambiguous in switch '{parameter_name}'.")
-            indices.append(matches[0])
+        if parameter_names is None or len(parameter_names) == 0:
+            raise ValueError("The material sweep must reference at least one material switch.")
+        parameter_names = [str(name) for name in parameter_names]
+        if len(set(parameter_names)) != len(parameter_names):
+            raise ValueError("The material sweep references a switch more than once.")
+        if sweep_type not in {"filled", "sparse"}:
+            raise ValueError("sweep_type must be 'filled' or 'sparse'.")
+        if isinstance(material_names, list):
+            if len(parameter_names) != 1:
+                raise ValueError("Specify material labels for each switch using a mapping.")
+            selections = {parameter_names[0]: material_names}
+        elif isinstance(material_names, Mapping):
+            selections = material_names
+        else:
+            raise ValueError("material_names must be a list or a switch-to-labels mapping.")
+        if set(selections) != set(parameter_names):
+            raise ValueError(f"Expected material labels for switches {parameter_names}.")
+
+        value_rows = []
+        for parameter_name in parameter_names:
+            names = selections[parameter_name]
+            if not isinstance(names, list) or not names or any(
+                not isinstance(name, str) or not name for name in names
+            ):
+                raise ValueError(f"Switch '{parameter_name}' needs a non-empty list of labels.")
+            available_names = self._get_switch_material_names(parameter_name)
+            indices = []
+            for name in names:
+                matches = [
+                    index + 1 for index, label in enumerate(available_names) if label == name
+                ]
+                if not matches:
+                    raise ValueError(f"Material '{name}' is not in switch '{parameter_name}'.")
+                if len(matches) > 1:
+                    raise ValueError(f"Material '{name}' is ambiguous in switch '{parameter_name}'.")
+                indices.append(matches[0])
+            value_rows.append(np.asarray(indices, dtype=np.float64))
+        if sweep_type == "sparse" and len({len(row) for row in value_rows}) != 1:
+            raise ValueError("Sparse material sweeps require equally many labels for each switch.")
 
         set_material_sweep(
             sweep_node=node,
-            material_names=[parameter_name],
-            material_values=[np.asarray(indices, dtype=np.float64)],
-            sweep_type="filled",
+            material_names=parameter_names,
+            material_values=value_rows,
+            sweep_type=sweep_type,
         )
 
         self._update_data_from_model()
@@ -693,6 +852,12 @@ class CascadedSweepModel:
     def simulate(self):
         """Run the cascaded sweep simulation."""
 
+        self._material_snapshot_verified = False
+        self._solved_input_data = None
+        if self.input_data is None:
+            raise ValueError("No input data available for solution verification.")
+        self._validate_material_mapping(self.input_data)
+        self._reset_outputs_to_inputs_index()
         previous_datasets = set(self.model.datasets())
         if self.sweep_loop_types[0] == "BatchSweep":
             absolute_path_to_batch_dir = Path(self.dir_batch_data).absolute()
@@ -710,6 +875,11 @@ class CascadedSweepModel:
         self.model.solve(self.study_name)
 
         self._rename_last_dataset(self.solution_dataset_name, previous_datasets)
+        if self.input_data is None:
+            raise ValueError("No input data available for solution verification.")
+        self._verify_material_solution(self.input_data)
+        self._solved_input_data = self.input_data.copy(deep=True)
+        self._material_snapshot_verified = True
 
     def _rename_last_dataset(self, new_name: str, previous_datasets: set[str]):
         """Rename the last dataset in the model."""
@@ -737,6 +907,8 @@ class CascadedSweepModel:
                 "No input data available. Please set up the sweeps and run the simulation first."
             )
 
+        self._require_verified_material_snapshot()
+
         for column_name, spec in post_processing_exprs.items():
             values = self.model.evaluate(
                 expression=spec["expression"],
@@ -758,7 +930,11 @@ class CascadedSweepModel:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         # Save tabular data
-        input_df = self.input_data if self.input_data is not None else pd.DataFrame()
+        if self._material_snapshot_verified:
+            self._require_verified_material_snapshot()
+        input_df = self.input_data.copy() if self.input_data is not None else pd.DataFrame()
+        if isinstance(input_df.columns, pd.MultiIndex):
+            input_df[("material_snapshot_verified", "", "Provenance")] = self._material_snapshot_verified
         input_df.to_csv(target_dir / "input_data.csv", index=True)
         self.output_data.to_csv(target_dir / "output_data.csv", index=True)
 
@@ -891,6 +1067,11 @@ class CascadedSweepModel:
 
         :return: A list of loop levels for each geometry configuration.
         """
+        if len(self._material_switch_parameters()) > 1:
+            raise NotImplementedError(
+                "Automatic field loop selection is not supported for multiple material "
+                "switches; COMSOL loop ordering must be verified for this model."
+            )
         looplevel_array = self._get_looplevel_array()
         print(f"Loop levels from COMSOL: {looplevel_array}")
 
@@ -952,6 +1133,7 @@ class CascadedSweepModel:
         :param looplevel: List of lists specifying the loop levels of the parameter cascode.
         :param looplevelinput: List of strings specifying the loop level input type for each expression.
         """
+        self._require_verified_material_snapshot()
         # Check if the dataset exists
         if dataset_name not in self.model.datasets():
             raise ValueError(f"Dataset '{dataset_name}' does not exist.")

@@ -1,6 +1,6 @@
 # Material and arbitrary sweep implementation instructions
 
-This is a plan, not a description of implemented functionality. Update it as decisions are made and experiments verify or invalidate assumptions. Follow [COMSOL development and debugging instructions](comsol-development-instructions.md) for all live work.
+This plan tracks both completed and remaining work. Update it as decisions are made and experiments verify or invalidate assumptions. Follow [COMSOL development and debugging instructions](comsol-development-instructions.md) for all live work.
 
 ## Desired behavior
 
@@ -33,11 +33,13 @@ If both N49 grids are used at the same frequency, their intersection ends at 120
 
 ## Existing implementation and reuse
 
-- `mphsweepkit/sweep.py`: `set_material_sweep()` resolves material labels to one-based switch indices; `add_material_names_to_output_data()` uses the same switch lookup. `_resolve_material()` and `set_material_function_path()` find material entities and set interpolation paths. `set_frequency_sweep()` sets one frequency level and refreshes the tables; it does not correlate separate levels.
+- `mphsweepkit/sweep.py`: `set_material_sweep()` resolves material labels to one-based switch indices; input metadata records each switch's label and feature tag. `_resolve_material()` and `set_material_function_path()` find material entities and set interpolation paths. `set_frequency_sweep()` sets one frequency level and refreshes the tables; it does not correlate separate levels.
 - `mphsweepkit/sweep_get_set.py`: the lower-level material setter writes COMSOL's `pname`, `plistarr`, and `sweeptype`; reuse it after resolving labels to actual model-specific switch parameters and indices.
 - `mphsweepkit/sweep_cascade.py`: sparse mode pairs parameters within one sweep node, but `_combine_expanded_levels()` takes a Cartesian product across nodes. The current material and frequency nodes are separate: changing only the input table or filtering outputs does not prevent unwanted solves.
 - Existing geometry indexing expects columns grouped under `Geometry Sweep`. Global evaluation assigns values row-wise; field loop-level packing assumes a fixed rectangular cascade. Reuse these paths only where validated, and adapt them for ragged/non-Cartesian cases as needed.
 - The three study run notebooks use the current setter interface; preserving or migrating these call sites is part of the change. The lower-level setter is also exported through the package and may have external callers.
+- Multiple switches are selected using qualified switch parameters; duplicate material labels require switch-scoped lookup. Each input dataframe stores the numeric index, name, and tag, and material indices are checked against the solved dataset. Automatic field-loop packing rejects multiple switches: COMSOL exposed separate material and geometry axes in the tested case.
+- Save the verified input CSV with its solved model and restore it using `load_solved_input_data()` before later post-processing. This checks the current configuration and solution indices but cannot prove material definitions or model identity are unchanged. Legacy unverified inputs require a new solve.
 
 ## Implementation plan
 
@@ -58,12 +60,13 @@ If both N49 grids are used at the same frequency, their intersection ends at 120
 - Fixed and live-tested the duplicate dataset-label failure on repeated solves; old solutions still need to be persisted before the next solve.
 - A two-frequency N95 solve requested in descending order returned matching evaluated frequency, geometry, material-switch index, excitation, and temperature arrays. The new frequency setter was separately checked by live property and input-table read-back, without a subsequent solve.
 - Live-tested isolated one-point solves for all three materials. A 3F46 solve outside the common frequency grid with `extrap=none` failed explicitly with `Interpolation function is out of range`. N49 at 100 mT, 100 kHz, and geometry 10/30/10 mm also failed on the permeability interpolation during solver iteration, despite the average excitation being inside the grid. Candidate generation cannot determine that local-field failure in advance.
+- Multiple-switch sparse and filled configurations were read back from COMSOL. An isolated sparse two-switch solve was verified, including model/CSV reload; the duplicated switch had no physical selection, so two active regions remain untested. A further two-geometry, two-excitation, two-material-pair solve verified both switch arrays. Multi-switch automatic field export is intentionally rejected pending a general, verified loop mapping.
 - **Not yet implemented:** executing arbitrary operating points or material-dependent groups, saving/combining their results and field exports, or configuring the toroid notebook to use the new Celsius/no-extrapolation settings. The current toroid notebook still runs its original single-material cascade; the operating-point generator alone does not change what COMSOL solves.
 
 ## Decisions and open questions
 
 - What should the public arbitrary-sweep input shape be?
-- How should multiple material switches and duplicate labels be disambiguated?
+- How should field exports map and validate the COMSOL loop axes for arbitrary multiple-switch configurations, including frequency variation?
 - Confirm grid axis mappings, interpolation arguments, temperature settings, and whether both material functions constrain the solve. Determine how to report and handle candidate points outside the common grid domain without extrapolation.
 - Can the model encode the requested correlations in one native study, and can its solved datasets/field exports represent the resulting non-rectangular points? Determine experimentally.
 - What persistence and failure/restart behavior is needed if grouped solves are required?

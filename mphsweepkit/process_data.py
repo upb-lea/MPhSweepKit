@@ -572,6 +572,24 @@ class DataPlot:
         if df.empty:
             return
 
+        for column in df.columns:
+            name = column[0] if isinstance(column, tuple) else column
+            if not isinstance(name, str) or not name.startswith("matsw.") or name.endswith(("_name", "_tag")):
+                continue
+            material_values = pd.to_numeric(df[column], errors="coerce")
+            if (material_values.isna() & df[column].notna()).any():
+                raise ValueError(f"Invalid material indices in '{name}'.")
+            grouped_names = {
+                key[0] if isinstance(key, tuple) else key for key in (color_key, style_key)
+            }
+            if material_values.nunique(dropna=True) > 1 and not grouped_names.intersection(
+                {name, f"{name}_name", f"{name}_tag"}
+            ):
+                raise ValueError(
+                    f"Multiple materials in '{name}'; filter by that switch or group "
+                    "the plot by its value, name, or tag."
+                )
+
         # Build color and style maps for the unique values in the filtered dataframe.
         color_values, style_values, color_map, style_map, marker_map = self._build_style_maps(
             df, color_key, style_key, settings

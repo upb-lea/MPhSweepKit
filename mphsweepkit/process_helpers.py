@@ -278,6 +278,7 @@ def get_internal_idx_from_filters(
     *,
     geometry_col: str = "geometry_idx",
     internal_idx_col: str = "internal_idx",
+    require_unique: bool = False,
 ) -> list[int]:
     """
     Return `internal_idx` value(s) for a selected geometry and additional filters.
@@ -288,9 +289,10 @@ def get_internal_idx_from_filters(
         Keys are column names, values are either scalar values (exact match) or iterables (membership match).
     :param geometry_col: Column name in `combined_df` that stores geometry indices.
     :param internal_idx_col: Column name in `combined_df` that stores internal indices.
+    :param require_unique: Reject filters that match more than one solution.
     :returns: All matching `internal_idx` values as `list[int]`.
     :raises KeyError: If one or more required columns are missing in `combined_df`.
-    :raises ValueError: If no match is found.
+    :raises ValueError: If no match is found, or multiple matches when uniqueness is required.
     """
     required_cols = {geometry_col, internal_idx_col, *extra_filters.keys()}
     missing = [c for c in required_cols if c not in combined_df.columns]
@@ -305,6 +307,11 @@ def get_internal_idx_from_filters(
     if len(matches) == 0:
         raise ValueError(
             f"No match for geometry_idx={geometry_idx} and filters={extra_filters}"
+        )
+    if require_unique and len(matches) != 1:
+        raise ValueError(
+            f"Multiple matches for geometry_idx={geometry_idx} and filters={extra_filters}; "
+            "refine the filters."
         )
     return matches
 
