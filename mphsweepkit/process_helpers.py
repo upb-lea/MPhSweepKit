@@ -124,13 +124,24 @@ def read_fields_on_geometry(subfolder, description, geometry_idx, target_length_
             coordinates = ["r", "z"]
 
         words = header[dimension:]
-        expression_names = []
-        start = 0
-
-        for i, word in enumerate(words):
-            if word == "@" and i + 1 < len(words):
-                expression_names.append(" ".join(words[start:i + 2]))
-                start = i + 2
+        first_at = words.index("@") if "@" in words else -1
+        marker = words[:first_at + 1] if first_at >= 0 else []
+        starts = [
+            index for index in range(len(words))
+            if marker and words[index:index + len(marker)] == marker
+        ]
+        if starts and len(starts) == expressions and starts[0] == 0:
+            boundaries = starts[1:] + [len(words)]
+            expression_names = [
+                " ".join(words[start:end]) for start, end in zip(starts, boundaries)
+            ]
+        else:
+            expression_names = []
+            start = 0
+            for i, word in enumerate(words):
+                if word == "@" and i + 1 < len(words):
+                    expression_names.append(" ".join(words[start:i + 2]))
+                    start = i + 2
 
         if len(expression_names) != expressions:
             raise ValueError("Could not parse all expression names")

@@ -14,5 +14,13 @@ from .pre_processing import (
     valid_flux_densities,
 )
 from .sweep import CascadedSweepModel
+from .arbitrary_sweep import (
+    ArbitrarySweepCase,
+    ArbitrarySweepGeometry,
+    ArbitrarySweepPlan,
+    configure_arbitrary_sweep,
+    export_arbitrary_fields,
+    verify_arbitrary_field_exports,
+)
 from .sweep_cascade import *
 from .sweep_get_set import *

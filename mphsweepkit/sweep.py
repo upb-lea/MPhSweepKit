@@ -35,6 +35,8 @@ class CascadedSweepModel:
         study_name: str,
         show_param_names: bool = False,
         data_dir: str | Path = ".",
+        *,
+        arbitrary_input_path: str | Path | None = None,
     ):
         """Initialize a cascaded sweep model.
 
@@ -54,9 +56,10 @@ class CascadedSweepModel:
         self.sweep_loop_nodes = self.node_studies.children()
         self.sweep_loop_levels = [node.name() for node in self.sweep_loop_nodes]
         self.sweep_loop_types = [node.type() for node in self.sweep_loop_nodes]
-        self.sweep_loop_lengths = [
-            self._get_loop_length(node) for node in self.sweep_loop_nodes
-        ]
+        self.sweep_loop_lengths = (
+            [self._get_loop_length(node) for node in self.sweep_loop_nodes]
+            if arbitrary_input_path is None else []
+        )
         self.print_initialization_summary(show_param_names=self.show_param_names)
 
         # Set...
@@ -80,7 +83,10 @@ class CascadedSweepModel:
         self.output_data: pd.DataFrame = pd.DataFrame()
         self._material_snapshot_verified = False
         self._solved_input_data: pd.DataFrame | None = None
-        self._update_data_from_model()
+        if arbitrary_input_path is None:
+            self._update_data_from_model()
+        else:
+            self._load_arbitrary_input_data(arbitrary_input_path)
 
     @property
     def combined_data(self) -> pd.DataFrame:
@@ -178,6 +184,7 @@ class CascadedSweepModel:
         """
         self._material_snapshot_verified = False
         self._solved_input_data = None
+        self._arbitrary_columns = None
         list_of_sweep_properties = [node.properties() for node in self.sweep_loop_nodes]
 
         input_data, unit_map, sweep_map = get_cascaded_dataset(
@@ -409,6 +416,85 @@ class CascadedSweepModel:
             if not self.input_data.equals(self._solved_input_data):
                 raise ValueError("Input data changed after the material snapshot was verified.")
             self._verify_material_solution(self.input_data)
+            self._verify_arbitrary_solution(self.input_data)
+
+    def _verify_arbitrary_solution(self, frame: pd.DataFrame) -> None:
+        for name, unit in getattr(self, "_arbitrary_columns", None) or []:
+            expected = pd.to_numeric(frame[self._input_column(frame, name)], errors="raise")
+            actual = np.asarray(
+                self.model.evaluate(name, unit=unit or "1", dataset=self.solution_dataset_name)
+            ).reshape(-1)
+            if actual.size != len(expected) or not np.allclose(
+                actual, expected.to_numpy(dtype=float), rtol=1e-10, atol=1e-9
+            ):
+                raise ValueError(f"Solved {name} values do not match arbitrary sweep input rows.")
+
+    def _load_arbitrary_input_data(self, path: str | Path) -> None:
+        """Restore an arbitrary input snapshot and verify it against the solution."""
+        source = Path(path)
+        saved = pd.read_csv(source, header=[0, 1, 2], index_col=0, dtype=str, keep_default_na=False)
+        saved.columns = pd.MultiIndex.from_tuples(
+            [tuple("" if str(value).startswith("Unnamed:") else str(value) for value in column)
+             for column in saved.columns],
+            names=list(METADATA_ROW_NAMES),
+        )
+        verified_column = ("material_snapshot_verified", "", "Provenance")
+        if saved.empty or verified_column not in saved or not saved[verified_column].str.lower().eq("true").all():
+            raise ValueError(f"{source}: no verified material snapshot.")
+        saved = saved.drop(columns=[verified_column])
+        names = saved.columns.get_level_values("name")
+        if saved.columns.has_duplicates or names.has_duplicates:
+            raise ValueError(f"{source}: duplicate input column names.")
+        if saved.index.astype(str).tolist() != [str(index) for index in range(len(saved))]:
+            raise ValueError(f"{source}: invalid input row indices.")
+
+        switches = self._material_switch_parameters()
+        if len(switches) != 1:
+            raise ValueError("Arbitrary snapshot reload requires exactly one material switch.")
+        switch = switches[0]
+        text_columns = {f"{switch}_name", f"{switch}_tag"}
+        for column in saved.columns:
+            if column[0] not in text_columns:
+                saved[column] = pd.to_numeric(saved[column], errors="raise")
+                if not np.isfinite(saved[column].to_numpy(dtype=float)).all():
+                    raise ValueError(f"{source}: nonfinite input values for {column[0]}.")
+        saved.index = pd.RangeIndex(len(saved))
+        for name in ("case_geometry_id", "case_id", "freq", "geometry_idx", "internal_idx"):
+            self._input_column(saved, name)
+        geometry_ids = saved[self._input_column(saved, "case_geometry_id")]
+        case_ids = saved[self._input_column(saved, "case_id")]
+        geometry_indices = saved[self._input_column(saved, "geometry_idx")]
+        internal_indices = saved[self._input_column(saved, "internal_idx")]
+        if (
+            (geometry_ids < 1).any() or (geometry_ids % 1 != 0).any()
+            or (case_ids < 1).any() or (case_ids % 1 != 0).any()
+            or not np.array_equal(geometry_indices.to_numpy(), geometry_ids.to_numpy() - 1)
+            or not np.array_equal(
+                internal_indices.to_numpy(), geometry_ids.groupby(geometry_ids, sort=False).cumcount().to_numpy()
+            )
+        ):
+            raise ValueError(f"{source}: invalid geometry or case identities.")
+
+        geometry_nodes = [node for node in self.sweep_loop_nodes if node.type() == "BatchSweep"]
+        if len(geometry_nodes) != 1:
+            raise ValueError("Arbitrary snapshot reload requires one geometry Batch Sweep.")
+        geometry_names = geometry_nodes[0].property("pname")
+        if isinstance(geometry_names, str):
+            geometry_names = [geometry_names]
+        for name in geometry_names:
+            self._input_column(saved, str(name))
+        columns = [
+            (str(column[0]), str(column[1]))
+            for column in saved.columns
+            if column[0] not in text_columns | {switch, "geometry_idx", "internal_idx"}
+        ]
+        self._arbitrary_columns = columns
+        self._verify_material_solution(saved)
+        self._verify_arbitrary_solution(saved)
+        self.input_data = saved
+        self._reset_outputs_to_inputs_index()
+        self._solved_input_data = saved.copy(deep=True)
+        self._material_snapshot_verified = True
 
     def load_solved_input_data(self, path: str | Path | None = None) -> None:
         """Restore and verify an input dataframe saved after a successful solve."""
@@ -744,6 +830,7 @@ class CascadedSweepModel:
         sweep_type: Literal["sparse", "filled"] = "filled",
     ) -> None:
         """Set material labels for one or more switches in a sweep node."""
+        self._require_cascaded_configuration()
         if sweep_name not in self.sweep_loop_levels:
             raise ValueError(f"Sweep name '{sweep_name}' not found in the model.")
         sweep_index = self.sweep_loop_levels.index(sweep_name)
@@ -812,6 +899,7 @@ class CascadedSweepModel:
         sweep_type: str = "sparse",
     ):
         """Set the data for a specific parametric sweep."""
+        self._require_cascaded_configuration()
         if sweep_name not in self.sweep_loop_levels:
             raise ValueError(f"Sweep name '{sweep_name}' not found in the model.")
         sweep_index = self.sweep_loop_levels.index(sweep_name)
@@ -839,6 +927,7 @@ class CascadedSweepModel:
         frequency_unit: str = "Hz",
     ) -> None:
         """Set a frequency sweep and refresh the input and output tables."""
+        self._require_cascaded_configuration()
         if sweep_name not in self.sweep_loop_levels:
             raise ValueError(f"Sweep name '{sweep_name}' not found in the model.")
         values = np.asarray(frequency_values, dtype=np.float64)
@@ -847,6 +936,13 @@ class CascadedSweepModel:
         node = self.sweep_loop_nodes[self.sweep_loop_levels.index(sweep_name)]
         set_frequency_sweep(node, values, frequency_unit)
         self._update_data_from_model()
+
+    def _require_cascaded_configuration(self) -> None:
+        if getattr(self, "_arbitrary_columns", None):
+            raise ValueError(
+                "The model is configured for an arbitrary sweep; load a fresh model "
+                "before changing cascaded sweep settings."
+            )
 
     # Simulation
     def simulate(self):
@@ -868,16 +964,18 @@ class CascadedSweepModel:
                 f"Batch directory for the geometric sweep set to: {absolute_path_to_batch_dir}"
             )
 
-        try:
-            self.model.build()
-        except Exception:
-            pass
+        if not getattr(self, "_arbitrary_columns", None):
+            try:
+                self.model.build()
+            except Exception:
+                pass
         self.model.solve(self.study_name)
 
         self._rename_last_dataset(self.solution_dataset_name, previous_datasets)
         if self.input_data is None:
             raise ValueError("No input data available for solution verification.")
         self._verify_material_solution(self.input_data)
+        self._verify_arbitrary_solution(self.input_data)
         self._solved_input_data = self.input_data.copy(deep=True)
         self._material_snapshot_verified = True
 
@@ -1067,6 +1165,10 @@ class CascadedSweepModel:
 
         :return: A list of loop levels for each geometry configuration.
         """
+        if getattr(self, "_arbitrary_columns", None):
+            raise NotImplementedError(
+                "Automatic field loop selection for arbitrary sweeps is not supported yet."
+            )
         if len(self._material_switch_parameters()) > 1:
             raise NotImplementedError(
                 "Automatic field loop selection is not supported for multiple material "

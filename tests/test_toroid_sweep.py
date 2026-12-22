@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from mphsweepkit import MaterialOperatingPoint
+from mphsweepkit.arbitrary_sweep import _frequency_expression
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +54,21 @@ class ToroidSweepTests(unittest.TestCase):
             self.assertEqual(fluxes, [25, 50, 75, 100])
             self.assertEqual(max(frequencies), maximum)
             self.assertEqual(temperature, 60)
+
+    def test_arbitrary_plan_keeps_each_material_frequency_range_per_geometry(self):
+        points = toroid.prepare_points(ROOT / "examples" / "materials")
+        plan = toroid.prepare_arbitrary_plan(points, toroid.GEOMETRIES_MM)
+        rows = plan.input_data()
+        self.assertEqual(len(rows), 480)
+        self.assertIn("range(", _frequency_expression(plan))
+        self.assertEqual([len(geometry.cases) for geometry in plan.geometries], [12, 12, 12])
+        for geometry in plan.geometries:
+            frequencies = {}
+            for case in geometry.cases:
+                frequencies.setdefault(case.material, set()).update(case.frequencies)
+            self.assertEqual(max(frequencies["N95 (LEA_MTB)"]), 750)
+            self.assertEqual(max(frequencies["N49 (LEA_MTB)"]), 1200)
+            self.assertEqual(max(frequencies["3F46 (LEA_MTB)"]), 2000)
 
     def test_ragged_or_duplicate_group_is_rejected(self):
         points = [

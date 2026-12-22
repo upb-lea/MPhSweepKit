@@ -30,6 +30,34 @@ def prepare_points(material_dir: Path) -> list[msk.MaterialOperatingPoint]:
     return msk.material_operating_points(bounds, [25, 50, 75, 100], 60, 100_000)
 
 
+def prepare_arbitrary_plan(
+    points: list[msk.MaterialOperatingPoint],
+    geometries: list[tuple[float, float, float]],
+) -> msk.ArbitrarySweepPlan:
+    """Prepare the study's material-specific cases for each geometry."""
+    if not geometries or any(len(geometry) != 3 for geometry in geometries):
+        raise ValueError("At least one three-parameter geometry is required.")
+    grouped: dict[tuple[str, float, float], list[float]] = {}
+    for point in points:
+        key = (point.material, point.flux_density_mt, point.temperature_c)
+        grouped.setdefault(key, []).append(point.frequency_hz / 1000)
+    cases = [
+        msk.ArbitrarySweepCase(
+            material, {"b_mean": flux, "core_temperature": temperature}, frequencies
+        )
+        for (material, flux, temperature), frequencies in grouped.items()
+    ]
+    return msk.ArbitrarySweepPlan(
+        [
+            msk.ArbitrarySweepGeometry(dict(zip(("h_c", "d_o", "d_i"), geometry)), cases)
+            for geometry in geometries
+        ],
+        {"h_c": "mm", "d_o": "mm", "d_i": "mm"},
+        {"b_mean": "mT", "core_temperature": "degC"},
+        "kHz",
+    )
+
+
 def configure_materials(csm: msk.CascadedSweepModel, material_dir: Path) -> None:
     """Configure and read back the two interpolation functions per material."""
     for material, prefix in MATERIAL_FILES.items():

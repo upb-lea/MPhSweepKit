@@ -115,21 +115,61 @@ run simulations or verify local field values.
 Checking requested average flux densities against these bounds does not ensure
 that every local COMSOL field value is within the permeability grid.
 
+Experimental case-index sweep
+-----------------------------
+
+``ArbitrarySweepPlan`` describes ordered geometries and their individual
+``ArbitrarySweepCase`` records. ``configure_arbitrary_sweep`` configures a
+fresh ``CascadedSweepModel`` using a single material switch and a native
+geometry Batch Sweep. It validates the solved material, geometry, excitation,
+case and frequency values before allowing global post-processing.
+
+::
+
+    import mphsweepkit as msk
+
+    cases = [
+        msk.ArbitrarySweepCase("N95 (LEA_MTB)", {"b_mean": 25}, [100, 200, 750]),
+        msk.ArbitrarySweepCase("N49 (LEA_MTB)", {"b_mean": 50}, [100, 200, 300]),
+    ]
+    plan = msk.ArbitrarySweepPlan(
+        [msk.ArbitrarySweepGeometry({"d_o": 14}, cases)],
+        geometry_units={"d_o": "mm"},
+        parameter_units={"b_mean": "mT"},
+        frequency_unit="kHz",
+    )
+    msk.configure_arbitrary_sweep(csm, plan)
+    csm.simulate()
+    csm.post_process_globals(global_expressions)
+
+This initial adapter only supports either one frequency per case, or at least
+two strictly increasing frequencies per case whose values before the last are
+evenly spaced. The final frequency may be nonuniform. Mixing single- and
+multiple-frequency cases is not yet supported; unsupported lists raise an
+error. It does not yet provide geometry-file scheduling or general arbitrary
+frequency lists. A saved
+arbitrary sweep can be reopened by passing ``arbitrary_input_path`` to
+``CascadedSweepModel``. It verifies the recorded material identities and all
+numeric case values against the solution. ``export_arbitrary_fields`` matches
+outer solution indices to those verified cases and checks the exported field
+headers. Keep the saved model and input CSV together; these checks cannot
+establish that material definitions or model identity are unchanged.
+
 Toroid material-dependent example
 ---------------------------------
 
-The ``examples/studies/toroid_cross_section`` run notebook solves one
-rectangular group per material, using common permeability/permittivity bounds
-for candidates and linear interpolation-function extrapolation. Local fields
-outside the material grids therefore use extrapolated material values. Each
-group has its own solved model and global CSVs under
-``material_results/run_001/<material>/``; choose a fresh run directory to avoid
-overwriting an earlier run. A failed group stops execution and leaves completed
-groups intact. Local fields or solver iterations can still exceed the grids.
+The ``examples/studies/toroid_cross_section`` notebooks run the three
+geometries in one native Batch Sweep, with material-dependent excitation and
+frequency cases inside each geometry job. Candidates use common
+permeability/permittivity bounds and linear interpolation-function
+extrapolation. Local fields outside the grids therefore use extrapolated values.
 
-Select the same run and a completed material in the post-processing notebook;
-repeat it for other groups. Its field exports and the plotting notebook use that
-group's own indices and folders. N49's common grid ends at 1.2 MHz.
+Choose a fresh ``material_results/run_...`` directory in the run notebook and
+use the same directory in the post-processing and plotting notebooks. The run
+contains one solved model and global CSVs for all materials; select a material
+in the plotting notebook. N49's common grid ends at 1.2 MHz. The full
+480-point example has not yet been run with this adapter. Geometry-file
+scheduling for large studies is not implemented yet.
 
 Typical workflow 
 -------------------
