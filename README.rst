@@ -31,6 +31,13 @@ Core API
 - ``DataPlot.measurement_vs_simulation(...)`` -> overlays grouped measurement series on simulation plots
 - ``synchronize_axes(...)`` -> applies common x/y limits to a collection of plot axes
 
+Architecture
+------------
+
+See the `architecture analysis <doc/architecture.md>`_ and its
+`dependency graph <doc/dependency-graph.md>`_ for package responsibilities,
+coupling, and modularity opportunities.
+
 Material sweeps and grid bounds
 -------------------------------
 
