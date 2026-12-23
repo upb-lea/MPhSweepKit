@@ -18,7 +18,6 @@ from mphsweepkit.sweep_get_set import (
     set_material_sweep,
     set_parametric_sweep,
 )
-from mphsweepkit.process_helpers import load_post_processing_exprs
 
 
 class PostProcessSpec(TypedDict):
