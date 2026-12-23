@@ -163,11 +163,11 @@ Recommended order, keeping behavior stable:
    application opt-in. This is useful if users need preprocessing or result
    loading without importing all integrations; it is not necessary if eager
    imports are an intentional package contract.
-6. **Align distribution metadata.** `pyproject.toml` points to `README.md`
-   although the repository README is `README.rst`; it also does not declare
-   runtime dependencies in project metadata, while `requirements.txt` lists
-   them. Aligning these sources would make installation metadata agree with
-   the documented package requirements.
+6. **Declare runtime dependencies in project metadata.** The README path in
+   `pyproject.toml` now matches the canonical `README.md`, but the runtime
+   dependencies are listed only in `requirements.txt`, not in project
+   metadata. Declaring them in `pyproject.toml` would make package installation
+   in a fresh environment more reliable.
 
 Preserve the existing MultiIndex metadata convention, sweep-level semantics,
 and saved-data layout while making any of these changes. The pure helpers and

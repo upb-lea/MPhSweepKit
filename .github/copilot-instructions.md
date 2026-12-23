@@ -24,7 +24,7 @@ MPhSweepKit is a Python package for large magnetic-component sweep studies using
   - `process_derive.py`: derived pandas columns and unit conversions.
 - `examples/studies/`: runnable notebook studies; each study normally has run, post-processing, and plotting notebooks.
 - `tests/`: `unittest` tests that can run without a COMSOL solve.
-- `README.rst`: the actual project README. `pyproject.toml` currently declares `README.md`, which does not exist; point new documentation at `README.rst`.
+- `README.md`: the canonical project README; `pyproject.toml` points to this file.
 
 ## Typical workflow
 
@@ -43,7 +43,7 @@ MPhSweepKit is a Python package for large magnetic-component sweep studies using
 - Preserve pandas MultiIndex column metadata and the existing `DataFrame` conventions.
 - Preserve COMSOL sweep-loop assumptions and the distinction between geometry, material, parametric/excitation, and frequency levels.
 - Keep field output paths and names compatible with `field_data/<subfolder>/geometry_<index>_<description>.txt`.
-- Update `README.rst` and notebook examples when public API behavior or workflow steps change.
+- Update `README.md` and notebook examples when public API behavior or workflow steps change.
 - Avoid changing dependencies unless the task requires it; `numpy`, `pandas`, `matplotlib`, and `mph` are the declared runtime dependencies.
 
 ## Validation
