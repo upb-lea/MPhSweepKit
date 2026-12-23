@@ -44,7 +44,7 @@ MPhSweepKit is a Python package for large magnetic-component sweep studies using
 - Preserve COMSOL sweep-loop assumptions and the distinction between geometry, material, parametric/excitation, and frequency levels.
 - Keep field output paths and names compatible with `field_data/<subfolder>/geometry_<index>_<description>.txt`.
 - Update `README.md` and notebook examples when public API behavior or workflow steps change.
-- Avoid changing dependencies unless the task requires it; `numpy`, `pandas`, `matplotlib`, and `mph` are the declared runtime dependencies.
+- Avoid changing dependencies unless the task requires it; `pyproject.toml` declares the runtime dependencies.
 
 ## Validation
 

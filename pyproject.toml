@@ -11,6 +11,12 @@ authors = [
 description = "Python-based tooling for large-scale parameter sweeps of magnetic components in power electronics"
 readme = "README.md"
 requires-python = ">=3.13"
+dependencies = [
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "mph",
+]
 
 [project.urls]
 Homepage = "https://github.com/upb-lea/MPhSweepKit"

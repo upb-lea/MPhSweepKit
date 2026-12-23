@@ -108,6 +108,5 @@ flowchart LR
   dashed edge makes that hidden coupling visible.
 - `meta_names.py` is shared metadata infrastructure. `meta_tex.py` configures
   Matplotlib globally when imported; the package facade currently imports it.
-- The declared package use cases require NumPy, pandas, Matplotlib, and MPh.
-  The installed-package metadata should also be kept aligned with
-  `requirements.txt`.
+- Runtime dependencies (NumPy, pandas, Matplotlib, and MPh) are declared in
+  `pyproject.toml`.

@@ -163,16 +163,13 @@ Recommended order, keeping behavior stable:
    application opt-in. This is useful if users need preprocessing or result
    loading without importing all integrations; it is not necessary if eager
    imports are an intentional package contract.
-6. **Declare runtime dependencies in project metadata.** The README path in
-   `pyproject.toml` now matches the canonical `README.md`, but the runtime
-   dependencies are listed only in `requirements.txt`, not in project
-   metadata. Declaring them in `pyproject.toml` would make package installation
-   in a fresh environment more reliable.
-
 Preserve the existing MultiIndex metadata convention, sweep-level semantics,
 and saved-data layout while making any of these changes. The pure helpers and
 existing non-COMSOL tests provide a practical place to add regression coverage
 before changing orchestration boundaries.
+
+Runtime dependencies are declared in `[project.dependencies]` in
+`pyproject.toml`; avoid maintaining a duplicate unpinned dependency list.
 
 ## Assessment limits
 
